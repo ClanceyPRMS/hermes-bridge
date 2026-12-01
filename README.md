@@ -209,6 +209,15 @@ pull 时列出「对面有而你没有」的项——**只提示，不自动装*
 `python3 tools/apply-plugin-mounts.py --config <config.yaml> --plugin <名字> --voice --apply`
 （只加缺的，保留注释和 CRLF，写前自动备份，写完用 YAML 解析自检）。
 
+**配置差异要不要收敛**：路径、密钥、模型默认值不同是正常的；但模型别名、`stt.language`、
+新手提示开关这类「个人偏好」应该一致。`tools/unify-config.py` 把两边往同一份已知良态收敛
+（ruamel round-trip，保留注释与 CRLF，自检不过不落盘）：
+
+```bash
+python3 tools/unify-config.py --config <config.yaml> --dry-run
+python3 tools/unify-config.py --config <config.yaml> --apply
+```
+
 ## 跨系统路径：`pathmap.json`
 
 两台机器的绝对路径必然不同（`D:\proj` vs `/mnt/d/proj`）。桌面端「把一个对话移进项目」
