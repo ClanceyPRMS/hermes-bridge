@@ -204,6 +204,11 @@ hermes-bridge pull --apply      # 到这台机器后
 另有 `env-<side>.json`：push 时记下「这台有什么」（`/opt/WorkBuddy`、systemd unit、代理脚本），
 pull 时列出「对面有而你没有」的项——**只提示，不自动装**。
 
+**插件文件到了但没启用怎么办**：`config.yaml` 故意不同步，所以插件代码过桥了、挂载点却没有，
+它物理存在却完全不工作。`pull` 会提示这种情况；补挂载点用
+`python3 tools/apply-plugin-mounts.py --config <config.yaml> --plugin <名字> --voice --apply`
+（只加缺的，保留注释和 CRLF，写前自动备份，写完用 YAML 解析自检）。
+
 ## 跨系统路径：`pathmap.json`
 
 两台机器的绝对路径必然不同（`D:\proj` vs `/mnt/d/proj`）。桌面端「把一个对话移进项目」
