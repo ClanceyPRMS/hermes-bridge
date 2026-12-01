@@ -40,13 +40,15 @@ Linux 上新聊的一切 ─────────┘   两边的记忆、技�
   ┌────────────────── 桥（vault）──────────────────┐
   │  state.db      合并库 · 只增不改                │
   │  memories/  skills/  projects.db  cron/         │
+  │  assets/       手写的环境配置 / 插件 / 人格      │
+  │  env-<机器>.json  这台装了什么（给对面看）       │
   └────────────────────────────────────────────────┘
        ▲                                          ▲
        │ ②pull（回来后）                          │ ②pull（回来后）
 
   可选的保险箱（anchor，一块小分区）：
-  profile/   = 记忆、人格、配置、技能打包（不可再生的那一小撮）
-  snapshots/ = 整库压缩快照（留最新 N 份）
+  profile/   = 记忆、人格、配置、技能打包、资源打包（不可再生的那一小撮）
+  桥目录/anchor-snapshots/ = 整库压缩快照（留最新 N 份）
 ```
 
 桥**不是**两边共用的活库——那在 NTFS + WAL 下迟早坏库。它是中转站：
@@ -171,9 +173,32 @@ hermes-bridge pull --apply      # 到这台机器后
 |---|---|
 | `.env` | API 密钥不进这个文件夹 |
 | `config.yaml` | 两台机器的路径/模型配置本来就该不同 |
-| `plugins/`、`attachments/` | 体积大、多为本机状态 |
+| `attachments/` | 体积大、多为本机状态 |
+| 程序本体（`/opt/WorkBuddy` 之类）、`workspace/`、`blobs/`、`cache/` | 重装比搬便宜；但**里面手写的部分**会搬，见下 |
 | `cron/executions.db`、`deliveries.db` | 「上次跑过」是本机流水，合了会判断变奇怪 |
 | 项目源码本身 | 桥不碰你真正的工程文件 |
+
+### 资源（assets）：环境搬不动，但手写的那部分要过桥
+
+桥最初只搬「聊天 + 记忆 + 技能」。可后来两边的差异搬到了**环境**上（插件、代理脚本、
+人格文件、事实库），于是出现了「技能过去了、技能依赖的环境没过去」——另一台拿到的是一份
+说得清、跑不起来的说明书。
+
+`ASSET_GROUPS` 现在默认搬三组（可在代码里加）：
+
+| 组 | 源 | 桥内 |
+|---|---|---|
+| `marika` | `~/.marika` | `assets/marika/` |
+| `plugins` | `<profile>/plugins` | `assets/plugins/` |
+| `workbuddy` | `~/.workbuddy` | `assets/workbuddy/` |
+
+- 只搬文本类扩展名；`.env` 硬挡、`__pycache__`/`.git`/`*.log` 跳过、单文件 >2MB 不搬
+- 基线按机器各记一份（`manifest.json → assets_seen`）
+- **只追加的文本按「行集超集」自动合并**（事实库这类），真冲突才报 `!` 并存 `backups/bridge-assets/`
+- push 只写桥、pull 只写本机；反方向的动作留到对面自己 push
+
+另有 `env-<side>.json`：push 时记下「这台有什么」（`/opt/WorkBuddy`、systemd unit、代理脚本），
+pull 时列出「对面有而你没有」的项——**只提示，不自动装**。
 
 ## 跨系统路径：`pathmap.json`
 
@@ -202,15 +227,20 @@ hermes-bridge pull --apply      # 到这台机器后
 
 ```
 .hermes-anchor          标记文件（脚本靠它认路）
-ANCHOR.json             时间 / 计数 / 每个文件的 sha256 / 快照列表
-profile/                记忆、SOUL.md、config.yaml、skills.tar.gz
-snapshots/snap-<ts>.db.gz        整库压缩快照（留最新 N 份）
-snapshots/snap-<ts>.json         这份的计数与 sha256
+ANCHOR.json             时间 / 计数 / 每个文件的 sha256 / 快照在哪
+profile/                记忆、SOUL.md、config.yaml、skills.tar.gz、assets.tar.gz
 ```
+
+**压缩整库快照默认放在桥旁边** `anchor-snapshots/snap-<ts>.db.gz`，不塞小分区：
+库长到 200MB+ 之后一份 gzip 就要 50MB，99MB 分区装不下第二份，会轮流删掉唯一那份。
+小分区只留它本职工作——那几样不可再生的文字件。改位置用 `--snapshots` 或
+`$HERMES_ANCHOR_SNAPSHOTS`。
 
 - 快照内容 = **桥 ∪ 本地**，所以「还没 push 就先 anchor」也不会漏消息
 - 每份快照生成后解压回去跑 `quick_check` 并核对计数，不过就不落盘
-- 空间预检按 `源大小 × 0.45 + 12MB`，不够就报错，不写一半
+- 空间预检按 `源大小 × 0.45 + 12MB`（实测压缩率 23%），不够就报错，不写一半
+- **别用「剩余空间够不够」决定快照放哪**：`snapshot_db()` 出来的临时库比活库小，
+  按空间判断会让快照在两个盘之间来回跳。目录固定，位置不对就先把旧的搬过去
 - 库长大了会自动轮转旧快照（结果里出现 `pruned`）
 
 ```bash

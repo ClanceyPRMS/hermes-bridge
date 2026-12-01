@@ -1053,6 +1053,207 @@ def sync_tree(src_root: Path, dst_root: Path, subdirs, dry=False, limit=None) ->
     return out
 
 
+# ---------------------------------------------------------------- 资源（手写配置 / 插件 / 人格）
+# 桥搬不动「装了一套程序」的环境（/opt/WorkBuddy、systemd unit、nginx 站点），
+# 但这些环境里**手写的那部分**必须过得去：事实库、代理脚本、插件代码、两个身体的人格。
+ASSET_GROUPS = [
+    {"name": "marika", "src": "~/.marika", "vault": "assets/marika",
+     "patterns": ["*.md", "*.py", "*.conf", "*.json", "*.html"], "recurse": False},
+    {"name": "plugins", "src": "<PROFILE>/plugins", "vault": "assets/plugins",
+     "patterns": ["*.py", "*.yaml", "*.yml", "*.json", "*.md", "*.txt",
+                  "*.toml", "*.cfg", "*.css", "*.html", "LICENSE", ".gitignore"],
+     "recurse": True},
+    {"name": "workbuddy", "src": "~/.workbuddy", "vault": "assets/workbuddy",
+     "patterns": ["*.md", "user-*-personal/*.md"], "recurse": False},
+]
+ASSET_MAX = 2 << 20      # 单文件超过 2MB 不搬：那是数据/程序本体，不是手写配置
+
+
+def _asset_root(spec: str, home: Path) -> Path:
+    if spec.startswith("<PROFILE>"):
+        return home / spec[len("<PROFILE>"):].lstrip("/")
+    return Path(os.path.expanduser(spec))
+
+
+def _asset_ok(p: Path) -> bool:
+    if not p.is_file():
+        return False
+    posix = p.as_posix()
+    if "__pycache__" in posix or posix.endswith((".pyc", ".pyo", ".log")):
+        return False
+    if "/.git/" in posix:
+        return False
+    if p.name == ".env" or p.name.startswith(".env."):
+        return False          # 密钥永不过桥
+    try:
+        return p.stat().st_size <= ASSET_MAX
+    except OSError:
+        return False
+
+
+def list_assets(root: Path, g: dict) -> list:
+    if not root.is_dir():
+        return []
+    found = set()
+    for pat in g["patterns"]:
+        for p in root.glob(pat):
+            if _asset_ok(p):
+                found.add(p.relative_to(root).as_posix())
+    if g.get("recurse"):
+        for p in root.rglob("*"):
+            if _asset_ok(p) and any(p.match(pat) for pat in g["patterns"]):
+                found.add(p.relative_to(root).as_posix())
+    return sorted(found)
+
+
+def _is_superset(big: Path, small: Path) -> bool:
+    """small 的每一行都在 big 里 → big 是它的追加版（facts.md 这类只增不改的文本）"""
+    try:
+        if big.stat().st_size > 4 << 20 or small.stat().st_size > 4 << 20:
+            return False
+        bl = big.read_text("utf-8", errors="replace").splitlines()
+        sl = small.read_text("utf-8", errors="replace").splitlines()
+        if len(bl) <= len(sl):
+            return False
+        bs = set(bl)
+        return all(line in bs for line in sl)
+    except Exception:
+        return False
+
+
+def _asset_backup(p: Path, home: Path, tag: str) -> None:
+    d = home / "backups" / "bridge-assets"
+    d.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%y%m%dT%H%M%S")
+    stem, suf = p.name.rsplit(".", 1) if "." in p.name else (p.name, "dat")
+    try:
+        shutil.copy2(p, d / f"{tag}-{stem}.{ts}.{suf}")
+    except Exception:
+        pass
+
+
+def sync_assets(home: Path, vault: Path, man: dict, dry=False, role="push") -> dict:
+    """手写资源的双向同步：只增不改，两边都改过就报冲突、谁都不覆盖。"""
+    out = {"copied": [], "kept": [], "conflicts": [], "groups": {}}
+    side = side_name()
+    seen = man.setdefault("assets_seen", {}).setdefault(side, {})
+    for g in ASSET_GROUPS:
+        lroot = _asset_root(g["src"], home)
+        vroot = vault / g["vault"]
+        rels = sorted(set(list_assets(lroot, g)) | set(list_assets(vroot, g)))
+        if not rels:
+            continue
+        base = seen.setdefault(g["name"], {})
+        st = out["groups"].setdefault(g["name"], {"copied": 0, "same": 0, "kept": 0, "conflict": 0})
+        for rel in rels:
+            lp, vp = lroot / rel, vroot / rel
+            lh = sha256(lp) if lp.exists() else None
+            vh = sha256(vp) if vp.exists() else None
+            tag = f"{g['name']}/{rel}"
+            if lh == vh:
+                st["same"] += 1
+                if lh and not dry:
+                    base[rel] = {"local": lh, "vault": vh}
+                continue
+            prev = base.get(rel) or {}
+            pl, pv = prev.get("local"), prev.get("vault")
+            if lh and not vh:
+                act = "to_vault"
+            elif vh and not lh:
+                act = "to_local"
+            elif _is_superset(lp, vp):
+                act = "to_vault"
+            elif _is_superset(vp, lp):
+                act = "to_local"
+            elif pl == lh:
+                act = "to_local"      # 本地没动过 → 收下对面的
+            elif pv == vh:
+                act = "to_vault"      # 桥没动过 → 把自己这份送上去
+            else:
+                act = "conflict"
+            if act == "conflict":
+                st["conflict"] += 1
+                out["conflicts"].append(tag)
+                if not dry and vp.exists():
+                    _asset_backup(vp, home, f"{g['name']}-vault")
+                continue
+            # 方向：push 只写桥，pull 只写本机；反方向的留到对面自己 push
+            if (role == "push" and act == "to_local") or (role == "pull" and act == "to_vault"):
+                st["kept"] += 1
+                out["kept"].append(tag)
+                continue
+            src_p, dst_p = (lp, vp) if act == "to_vault" else (vp, lp)
+            if dst_p.exists() and not dry:
+                _asset_backup(dst_p, home, f"{g['name']}-overwritten")
+            if not dry:
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_p, dst_p)
+                base[rel] = {"local": sha256(lp), "vault": sha256(vp)}
+            st["copied"] += 1
+            out["copied"].append(tag)
+    return out
+
+
+def print_assets(a: dict) -> None:
+    tot = sum(g["copied"] for g in a["groups"].values())
+    if tot or a["conflicts"]:
+        detail = " · ".join(f"{k} +{v['copied']}" for k, v in a["groups"].items() if v["copied"])
+        print(f"资源（事实库/插件/人格）：复制 {tot} 个" + (f"（{detail}）" if detail else ""))
+    for t in a["kept"][:5]:
+        print(f"  · {t}：对面更新，先留着 —— 下次在那边 push 就带过来")
+    for t in a["conflicts"]:
+        print(f"  ! {t}：两边都改过，谁都没覆盖 —— 对面那份已存 backups/bridge-assets/")
+
+
+# --- 环境清单：不搬程序本体，只让对面知道「你这边缺什么」
+ENV_KNOWN = [
+    ("WorkBuddy 程序", "/opt/WorkBuddy"),
+    ("CodeBuddy 代理脚本", "~/.marika/codebuddy-proxy.py"),
+    ("事实库", "~/.marika/facts.md"),
+]
+
+
+def probe_env() -> dict:
+    items = []
+    for what, raw in ENV_KNOWN:
+        p = Path(os.path.expanduser(raw))
+        if p.exists():
+            items.append({"what": what, "path": str(p)})
+    if os.name != "nt":
+        ud = Path.home() / ".config" / "systemd" / "user"
+        if ud.is_dir():
+            for f in sorted(ud.glob("*.service")):
+                if f.name == "hermes-gateway.service":
+                    continue
+                items.append({"what": "systemd user unit", "path": str(f)})
+    return {"side": side_name(), "at": now_iso(), "items": items}
+
+
+def write_env_manifest(vault: Path, dry=False) -> dict:
+    m = probe_env()
+    if not dry:
+        (vault / f"env-{side_name()}.json").write_text(
+            json.dumps(m, ensure_ascii=False, indent=2), "utf-8")
+    return m
+
+
+def diff_env(vault: Path) -> list:
+    """对面记下的东西里，本机没有的 → 人话清单（不会自动装）"""
+    me = {i["path"] for i in probe_env()["items"]}
+    missing = []
+    for f in sorted(vault.glob("env-*.json")):
+        if f.name == f"env-{side_name()}.json":
+            continue
+        try:
+            other = json.loads(f.read_text("utf-8"))
+        except Exception:
+            continue
+        for i in other.get("items", []):
+            if i.get("path") not in me:
+                missing.append(f"{i.get('path')}（{i.get('what')}｜来自 {other.get('side')}）")
+    return missing
+
+
 # ---------------------------------------------------------------- 统计
 REQUIRED_TABLES = ("sessions", "messages")
 
@@ -1300,7 +1501,8 @@ def _refresh_anchor(args, home: Path, vault: Path, dry: bool) -> None:
     if root is None:
         return
     try:
-        st = anchor_push(home, vault, root, dry=dry, force=getattr(args, "force", False))
+        st = anchor_push(home, vault, root, dry=dry, force=getattr(args, "force", False),
+                         snap_explicit=getattr(args, "snapshots", None))
     except SystemExit as e:
         print(f"  ! 保险箱刷新失败：{e}")
         return
@@ -1370,6 +1572,11 @@ def do_push(args) -> int:
         sync_projects(home / PROJECTS_DB, vault / PROJECTS_DB, dry=dry)
         sync_cron(home / "cron", vault / "cron", dry=dry)
         print(f"技能/脚本：复制 {sk['copied']} 个（对方已有的更新 {sk['newer_local']} 个保留不动）")
+        asr = sync_assets(home, vault, man, dry=dry, role="push")
+        print_assets(asr)
+        if not dry:
+            envm = write_env_manifest(vault)
+            print(f"环境清单：本机 {len(envm['items'])} 项 → env-{side_name()}.json")
         if not dry:
             man.setdefault("last_sync", {})["push_from_" + side_name()] = now_iso()
             save_manifest(vault, man)
@@ -1436,6 +1643,13 @@ def do_pull(args) -> int:
         sync_projects(vault / PROJECTS_DB, home / PROJECTS_DB, dry=dry, paths=load_paths(vault))
         sync_cron(vault / "cron", home / "cron", dry=dry)
         print(f"技能/脚本：复制 {sk['copied']} 个")
+        asr = sync_assets(home, vault, man, dry=dry, role="pull")
+        print_assets(asr)
+        miss_env = diff_env(vault)
+        if miss_env:
+            print(f"环境差异：对面有而本机没有 {len(miss_env)} 项（不会自动装，只是让你知道）")
+            for x in miss_env[:10]:
+                print(f"  · {x}")
         if not dry:
             man.setdefault("last_sync", {})["pull_to_" + side_name()] = now_iso()
             save_manifest(vault, man)
@@ -1482,7 +1696,46 @@ def _human_mb(n: int | float) -> str:
     return f"{n / 1048576:.1f}MB"
 
 
-def anchor_push(home: Path, vault: Path, root: Path, dry=False, force=False) -> dict:
+def _pick_snap_dir(root: Path, vault: Path | None, need: int,
+                   explicit: str | None = None) -> tuple[Path, str]:
+    """压缩快照放哪。
+
+    优先级：--snapshots > $HERMES_ANCHOR_SNAPSHOTS > 桥目录/anchor-snapshots（默认）。
+    99MB 小分区只留「不可再生的文字件」，整库快照几十 MB 放进去会立刻撑满、
+    还会在两个盘之间来回跳（snapshot_db 出来的临时库比活库小，按剩余空间判断会误判）。
+    只有桥不可用时才退回锚点。
+    """
+    if explicit:
+        return Path(explicit).expanduser(), "--snapshots 指定"
+    env = os.environ.get("HERMES_ANCHOR_SNAPSHOTS")
+    if env:
+        return Path(env).expanduser(), "环境变量指定"
+    if vault is not None:
+        return vault / "anchor-snapshots", "默认放桥旁（99MB 分区只留文字件）"
+    try:
+        if shutil.disk_usage(root).free >= need:
+            return root / "snapshots", "锚点"
+    except OSError:
+        pass
+    raise SystemExit(f"锚点只剩 {_human_mb(shutil.disk_usage(root).free)}，"
+                     f"整库快照要 {_human_mb(need)} —— 用 --snapshots 指定一个大点的目录")
+
+
+def _snap_dir_from_manifest(root: Path) -> Path:
+    """verify / restore 找快照：以 ANCHOR.json 记的位置为准，退回 root/snapshots"""
+    man_p = root / "ANCHOR.json"
+    if man_p.exists():
+        try:
+            d = json.loads(man_p.read_text("utf-8")).get("snapshots_dir")
+            if d:
+                return Path(d)
+        except Exception:
+            pass
+    return root / "snapshots"
+
+
+def anchor_push(home: Path, vault: Path, root: Path, dry=False, force=False,
+                snap_explicit: str | None = None) -> dict:
     """把「不可再生」的东西 + 一份压缩整库 放进小分区
 
     快照内容 = 桥 ∪ 本地（本地可能比桥新：还没 push 就先 anchor 也不会漏消息）
@@ -1537,6 +1790,19 @@ def anchor_push(home: Path, vault: Path, root: Path, dry=False, force=False) -> 
                 os.replace(tmp, tgt)
             out["copied"].append("skills.tar.gz")
 
+    # 2b) 资源（事实库 / 插件 / 人格）：几百 KB，手写的、不可再生，值得进保险箱
+    ad = vault / "assets"
+    if ad.is_dir():
+        tgt = prof_dir / "assets.tar.gz"
+        stamp = max((f.stat().st_mtime for f in ad.rglob("*") if f.is_file()), default=0)
+        if not tgt.exists() or tgt.stat().st_mtime < stamp or dry:
+            if not dry:
+                tmp = prof_dir / ".assets.tar.gz.tmp"
+                with tarfile.open(tmp, "w:gz") as tf:
+                    tf.add(ad, arcname="assets")
+                os.replace(tmp, tgt)
+            out["copied"].append("assets.tar.gz")
+
     # 3) 快照：桥 ∪ 本地 → 一致副本 → gzip -9
     tmpdir = Path(tempfile.mkdtemp(prefix="hbridge-anchor-"))
     try:
@@ -1559,6 +1825,26 @@ def anchor_push(home: Path, vault: Path, root: Path, dry=False, force=False) -> 
 
         cnts = counts(mix)
         out["counts"] = cnts
+
+        # 先定快照该放哪。位置不对就先把旧的搬过去 —— 跟「这次要不要新拍」无关，
+        # 否则剩下的空间对比会一直在两个盘之间来回跳。
+        need = int(mix.stat().st_size * 0.45) + (12 << 20)
+        snap_dir, why = _pick_snap_dir(root, vault, need, snap_explicit)
+        out["snap_dir"] = str(snap_dir)
+        if snap_dir.resolve() != (root / "snapshots").resolve():
+            stale = root / "snapshots"
+            if stale.is_dir():
+                for f in sorted(stale.glob("snap-*")):
+                    try:
+                        if not dry:
+                            snap_dir.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(f), str(snap_dir / f.name))
+                        out.setdefault("moved", []).append(f.name)
+                    except Exception:
+                        pass
+            if why and not dry:
+                print(f"  · 快照目录 {snap_dir}（{why}）")
+
         metas = sorted(snap_dir.glob("snap-*.json"))
         if metas and not force:
             try:
@@ -1571,10 +1857,8 @@ def anchor_push(home: Path, vault: Path, root: Path, dry=False, force=False) -> 
 
         if not out["skipped"]:
             ts = time.strftime("%Y%m%dT%H%M%S")
-            free = shutil.disk_usage(root).free
-            # gzip 实测约 37%，再留 12MB 余量给临时文件
-            need = int(mix.stat().st_size * 0.45) + (12 << 20)
-            # 库会长大：99MB 小分区装不下“旧快照 + 新快照”时，先轮转掉最旧的再写。
+            free = shutil.disk_usage(snap_dir if snap_dir.exists() else snap_dir.parent).free
+            # 库会长大：装不下"旧快照 + 新快照"时，先轮转掉最旧的再写。
             # 不这么做的话一旦 free < need 就永久失败（旧快照自己占着位置）。
             for old in sorted(snap_dir.glob("snap-*.db.gz")):
                 if free >= need:
@@ -1629,12 +1913,14 @@ def anchor_push(home: Path, vault: Path, root: Path, dry=False, force=False) -> 
         for f in sorted(prof_dir.rglob("*")):
             if f.is_file():
                 files[str(f.relative_to(prof_dir))] = {"sha256": sha256(f), "bytes": f.stat().st_size}
+        eff_snap = snap_dir if not out["skipped"] else _snap_dir_from_manifest(root)
         man = {
             "updated": now_iso(),
             "side": side_name(),
             "counts": out["counts"],
             "snapshot": out["snapshot"],
-            "snapshots": [f.name for f in sorted(snap_dir.glob("snap-*.db.gz"))],
+            "snapshots": [f.name for f in sorted(eff_snap.glob("snap-*.db.gz"))],
+            "snapshots_dir": str(eff_snap),
             "files": files,
         }
         (root / "ANCHOR.json").write_text(json.dumps(man, ensure_ascii=False, indent=2), "utf-8")
@@ -1647,10 +1933,13 @@ def cmd_anchor(args) -> int:
     root = anchor_root(args.anchor)
     if root is None:
         raise SystemExit("找不到小分区（99MB 那个卷）。挂上它，或用 --anchor 指定路径。")
-    st = anchor_push(home, vault, root, dry=args.dry_run, force=args.force)
+    st = anchor_push(home, vault, root, dry=args.dry_run, force=args.force,
+                     snap_explicit=getattr(args, "snapshots", None))
     free = shutil.disk_usage(root).free
     print(f"锚点 : {root}  （剩余 {_human_mb(free)}）")
     print(f"文字件复制 {len(st['copied'])} 个：{', '.join(st['copied']) or '无变化'}")
+    if st.get("moved"):
+        print(f"旧快照搬家：{', '.join(st['moved'])} → {st.get('snap_dir')}")
     if st["skipped"]:
         print("库快照：计数没变，跳过（已有那份就是最新的）")
     elif st["snapshot"]:
@@ -1674,7 +1963,7 @@ def cmd_verify(args) -> int:
     print(f"记录 : {man['counts']['messages']} 消息 / {man['counts']['sessions']} 会话")
     ok = True
     for name in man.get("snapshots", []):
-        gz = root / "snapshots" / name
+        gz = _snap_dir_from_manifest(root) / name
         if not gz.exists():
             print(f"  ! 快照缺失：{name}")
             ok = False
@@ -1702,10 +1991,10 @@ def cmd_restore(args) -> int:
     root = anchor_root(args.anchor)
     if root is None:
         raise SystemExit("找不到小分区。")
-    snaps = sorted((root / "snapshots").glob("snap-*.db.gz"))
+    snaps = sorted(_snap_dir_from_manifest(root).glob("snap-*.db.gz"))
     if not snaps:
         raise SystemExit("小分区里没有快照")
-    gz = root / "snapshots" / args.which if args.which else snaps[-1]
+    gz = _snap_dir_from_manifest(root) / args.which if args.which else snaps[-1]
     if not gz.exists():
         raise SystemExit(f"没有这个快照：{gz.name}")
     import gzip
@@ -1745,6 +2034,7 @@ def main(argv=None):
                                         "memory-resolve"])
     ap.add_argument("--vault", help="桥目录（默认：脚本所在目录 / $HERMES_BRIDGE）")
     ap.add_argument("--anchor", help="保险箱所在卷（默认自动找带 .hermes-anchor 的卷）")
+    ap.add_argument("--snapshots", help="压缩快照目录（默认：桥目录/anchor-snapshots；99MB 分区只留文字件）")
     ap.add_argument("--profile", default=None,
                     help=f"profile 名（默认：${PROFILE_ENV} 或 profiles 目录里唯一的那个）")
     ap.add_argument("--profile-home", help="直接指定 profile 目录（测试用）")

@@ -27,6 +27,11 @@ cron/
 scripts/
 backups/
 
+# 手写资源副本与环境清单（2026-12 新增的同步面，同样全是私人数据）
+assets/
+env-*.json
+anchor-snapshots/
+
 # 保险箱（小分区内容，若被 clone 到同一棵树里）
 .hermes-anchor
 ANCHOR.json
