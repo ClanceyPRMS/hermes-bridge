@@ -1,0 +1,24 @@
+[
+  {
+    "name": "agent",
+    "src": "~/.agent-assets",
+    "vault": "assets/agent",
+    "patterns": ["*.md", "*.py", "*.conf", "*.json", "*.html"],
+    "recurse": false
+  },
+  {
+    "name": "plugins",
+    "src": "<PROFILE>/plugins",
+    "vault": "assets/plugins",
+    "patterns": ["*.py", "*.yaml", "*.yml", "*.json", "*.md", "*.txt",
+                 "*.toml", "*.cfg", "*.css", "*.html", "LICENSE", ".gitignore"],
+    "recurse": true
+  },
+  {
+    "name": "workbuddy",
+    "src": "~/.workbuddy",
+    "vault": "assets/workbuddy",
+    "patterns": ["*.md", "user-*-personal/*.md"],
+    "recurse": false
+  }
+]

@@ -188,9 +188,13 @@ hermes-bridge pull --apply      # 到这台机器后
 
 | 组 | 源 | 桥内 |
 |---|---|---|
-| `marika` | `~/.marika` | `assets/marika/` |
+| `agent` | `~/.agent-assets` | `assets/agent/` |
 | `plugins` | `<profile>/plugins` | `assets/plugins/` |
 | `workbuddy` | `~/.workbuddy` | `assets/workbuddy/` |
+
+**路径是可配的**：桥目录下放一个 `assetmap.json`（格式同 `ASSET_GROUPS_DEFAULT`，
+不进版本库），就能把 `src` 指向你自己那个「助手工作目录」——见 `assetmap.example.json`。
+`<PROFILE>` 前缀表示 profile home 下的相对路径，`~` 表示用户主目录。
 
 - 只搬文本类扩展名；`.env` 硬挡、`__pycache__`/`.git`/`*.log` 跳过、单文件 >2MB 不搬
 - 基线按机器各记一份（`manifest.json → assets_seen`）

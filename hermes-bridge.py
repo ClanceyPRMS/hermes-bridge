@@ -1056,8 +1056,11 @@ def sync_tree(src_root: Path, dst_root: Path, subdirs, dry=False, limit=None) ->
 # ---------------------------------------------------------------- 资源（手写配置 / 插件 / 人格）
 # 桥搬不动「装了一套程序」的环境（/opt/WorkBuddy、systemd unit、nginx 站点），
 # 但这些环境里**手写的那部分**必须过得去：事实库、代理脚本、插件代码、两个身体的人格。
-ASSET_GROUPS = [
-    {"name": "marika", "src": "~/.marika", "vault": "assets/marika",
+#
+# 这只是一份**默认值**：真实路径用桥目录下的 assetmap.json 覆盖（格式相同，
+# 跟 pathmap.json 一样不进版本库）。各人给「助手工作目录」起的名字不一样。
+ASSET_GROUPS_DEFAULT = [
+    {"name": "agent", "src": "~/.agent-assets", "vault": "assets/agent",
      "patterns": ["*.md", "*.py", "*.conf", "*.json", "*.html"], "recurse": False},
     {"name": "plugins", "src": "<PROFILE>/plugins", "vault": "assets/plugins",
      "patterns": ["*.py", "*.yaml", "*.yml", "*.json", "*.md", "*.txt",
@@ -1067,6 +1070,19 @@ ASSET_GROUPS = [
      "patterns": ["*.md", "user-*-personal/*.md"], "recurse": False},
 ]
 ASSET_MAX = 2 << 20      # 单文件超过 2MB 不搬：那是数据/程序本体，不是手写配置
+
+
+def load_asset_groups(vault: Path) -> list:
+    """桥目录下的 assetmap.json 覆盖默认三组（跟 pathmap.json 同一套思路）。"""
+    f = vault / "assetmap.json"
+    if f.exists():
+        try:
+            data = json.loads(f.read_text("utf-8"))
+            if isinstance(data, list) and data:
+                return data
+        except Exception as e:
+            print(f"  ! assetmap.json 读不了（{e}），改用默认三组")
+    return ASSET_GROUPS_DEFAULT
 
 
 def _asset_root(spec: str, home: Path) -> Path:
@@ -1137,7 +1153,7 @@ def sync_assets(home: Path, vault: Path, man: dict, dry=False, role="push") -> d
     out = {"copied": [], "kept": [], "conflicts": [], "groups": {}}
     side = side_name()
     seen = man.setdefault("assets_seen", {}).setdefault(side, {})
-    for g in ASSET_GROUPS:
+    for g in load_asset_groups(vault):
         lroot = _asset_root(g["src"], home)
         vroot = vault / g["vault"]
         rels = sorted(set(list_assets(lroot, g)) | set(list_assets(vroot, g)))
@@ -1206,10 +1222,10 @@ def print_assets(a: dict) -> None:
 
 
 # --- 环境清单：不搬程序本体，只让对面知道「你这边缺什么」
+# 只列**桥搬不动**的：装了的程序、跑着的服务。能过桥的文件（事实库、代理脚本）
+# 属于 assets，不该在这里重复提示。
 ENV_KNOWN = [
     ("WorkBuddy 程序", "/opt/WorkBuddy"),
-    ("CodeBuddy 代理脚本", "~/.marika/codebuddy-proxy.py"),
-    ("事实库", "~/.marika/facts.md"),
 ]
 
 
