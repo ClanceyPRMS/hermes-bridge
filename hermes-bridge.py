@@ -1254,6 +1254,36 @@ def diff_env(vault: Path) -> list:
     return missing
 
 
+def _name_variants(name: str) -> set:
+    """插件名在 config 里可能写作反序或下划线形式（deepseek-web ↔ web-deepseek）"""
+    base = name.replace("_", "-")
+    parts = base.split("-")
+    out = {base, base.replace("-", "_")}
+    if len(parts) > 1:
+        out.add("-".join(reversed(parts)))
+        out.add("_".join(reversed(parts)))
+    return out
+
+
+def plugin_gaps(home: Path, vault: Path) -> list:
+    """桥里有这个插件，但本机 config.yaml 没提到它 → 文件到了也不会被加载。
+
+    只报，不改 config：两台机器的模型/路径配置本来就该不同，自动改是灾难。
+    """
+    vp = vault / "assets" / "plugins"
+    if not vp.is_dir():
+        return []
+    cfg = home / "config.yaml"
+    if not cfg.exists():
+        return []
+    text = cfg.read_text("utf-8", errors="replace")
+    gaps = []
+    for d in sorted(p for p in vp.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        if not any(v in text for v in _name_variants(d.name)):
+            gaps.append(d.name)
+    return gaps
+
+
 # ---------------------------------------------------------------- 统计
 REQUIRED_TABLES = ("sessions", "messages")
 
@@ -1650,6 +1680,11 @@ def do_pull(args) -> int:
             print(f"环境差异：对面有而本机没有 {len(miss_env)} 项（不会自动装，只是让你知道）")
             for x in miss_env[:10]:
                 print(f"  · {x}")
+        gaps = plugin_gaps(home, vault)
+        if gaps:
+            print(f"插件未启用：桥里有 {len(gaps)} 个插件，但本机 config.yaml 没挂"
+                  f"（文件已在 plugins/ 下，去 config.yaml 的 tools/providers 里加上就生效）")
+            print(f"  · {', '.join(gaps)}")
         if not dry:
             man.setdefault("last_sync", {})["pull_to_" + side_name()] = now_iso()
             save_manifest(vault, man)
